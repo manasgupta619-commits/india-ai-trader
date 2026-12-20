@@ -13,6 +13,7 @@ Usage:
   python scripts/market_data.py deals
   python scripts/market_data.py optionchain NIFTY
   python scripts/market_data.py universe nifty50
+  python scripts/market_data.py scan [--universe watchlist|nifty50|nifty500] [--mode orb|ema200|both]
   python scripts/market_data.py selftest
 
 Educational use only. Data may be delayed or incomplete. Not investment advice.
@@ -108,7 +109,7 @@ def _history_fallback(ysym: str, period: str, interval: str) -> pd.DataFrame:
 def history(ysym: str, period: str, interval: str) -> pd.DataFrame:
     """yfinance first, direct Yahoo API as fallback."""
     try:
-        df = history(ysym, period, interval)
+        df = yf.Ticker(ysym).history(period=period, interval=interval, auto_adjust=False)
         if not df.empty:
             return df
     except Exception:  # noqa: BLE001
@@ -178,6 +179,110 @@ def get_ema(symbol: str, span: int = 200, period: str = "2y") -> dict:
     close = float(df["Close"].iloc[-1])
     return {"symbol": ysym, f"ema{span}": round(float(ema.iloc[-1]), 2), "close": round(close, 2),
             "above": close > float(ema.iloc[-1])}
+
+
+# ---------------------------------------------------------------- batch scan
+# Default watchlist: 15 of the most liquid Nifty 50 names (fast, rate-limit friendly).
+WATCHLIST15 = [
+    "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN", "BHARTIARTL", "ITC",
+    "LT", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "M&M", "TATASTEEL", "MARUTI",
+]
+
+
+def _batch_download(tickers: list[str], period: str, interval: str) -> dict[str, pd.DataFrame]:
+    """ONE yf.download() call for all tickers -> {ticker: OHLCV frame}."""
+    raw = yf.download(tickers, period=period, interval=interval, group_by="ticker",
+                      auto_adjust=False, progress=False, threads=True)
+    out: dict[str, pd.DataFrame] = {}
+    if raw is None or raw.empty:
+        return out
+    for t in tickers:
+        try:
+            df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
+            df = df.dropna(subset=["Close"])
+        except KeyError:
+            continue
+        if not df.empty:
+            if df.index.tz is not None:
+                df = df.tz_convert("Asia/Kolkata")
+            out[t] = df
+    return out
+
+
+def scan(universe: str = "watchlist", mode: str = "both", limit: int = 10, span: int = 200) -> dict:
+    """Batch ORB + 200 EMA scan. Two yf.download() calls total, whatever the universe size."""
+    if universe == "watchlist":
+        syms = [s + ".NS" for s in WATCHLIST15]
+    else:
+        syms = get_universe(universe)
+    t0 = time.time()
+    intraday = _batch_download(syms, "1d", "5m") if mode in ("orb", "both") else {}
+    daily = _batch_download(syms + ["^INDIAVIX"], "2y", "1d")
+
+    vix = None
+    if "^INDIAVIX" in daily and len(daily["^INDIAVIX"]) > 1:
+        v = daily["^INDIAVIX"]["Close"]
+        vix = {"india_vix": round(float(v.iloc[-1]), 2),
+               "change_pct": round((float(v.iloc[-1]) / float(v.iloc[-2]) - 1) * 100, 2)}
+
+    rows, errors = [], []
+    for s in syms:
+        try:
+            if s not in daily:
+                raise RuntimeError("no daily data returned")
+            close = daily[s]["Close"]
+            last_px = float(close.iloc[-1])
+            vol_ratio = None
+            if mode in ("orb", "both"):
+                c = intraday.get(s)
+                if c is None or len(c) < 4:
+                    raise RuntimeError("no/too few 5m candles")
+                last_px = float(c["Close"].iloc[-1])
+                orh, orl = float(c["High"].iloc[:3].max()), float(c["Low"].iloc[:3].min())
+                vols = c["Volume"][c["Volume"] > 0]
+                avg = float(vols.mean()) if len(vols) else 0.0
+                if (orh - orl) / last_px * 100 <= 1.5 and avg > 0:
+                    for ts, r in c.iloc[3:].iterrows():
+                        ratio = float(r["Volume"]) / avg
+                        if r["Close"] > orh and ratio > 1:
+                            rows.append({"symbol": s, "setup": "ORB long", "trigger": round(orh, 2),
+                                         "last": round(last_px, 2), "vol_vs_avg": round(ratio, 2),
+                                         "note": f"first close above OR high at {ts:%H:%M}"})
+                            break
+                        if r["Close"] < orl and ratio > 1:
+                            rows.append({"symbol": s, "setup": "ORB short", "trigger": round(orl, 2),
+                                         "last": round(last_px, 2), "vol_vs_avg": round(ratio, 2),
+                                         "note": f"first close below OR low at {ts:%H:%M}"})
+                            break
+            if mode in ("ema200", "both"):
+                if len(close) < span + 1:
+                    raise RuntimeError(f"need {span + 1} daily bars, got {len(close)}")
+                ema = close.ewm(span=span, adjust=False).mean()
+                e_now, e_prev = float(ema.iloc[-1]), float(ema.iloc[-2])
+                c_now, c_prev = float(close.iloc[-1]), float(close.iloc[-2])
+                if c_now > e_now and c_prev <= e_prev:
+                    kind = "EMA200 breakout"
+                elif c_now < e_now and c_prev >= e_prev:
+                    kind = "EMA200 breakdown"
+                else:
+                    kind = None
+                if kind:
+                    rows.append({"symbol": s, "setup": kind, "trigger": round(e_now, 2),
+                                 "last": round(c_now, 2), "vol_vs_avg": None,
+                                 "note": f"daily close crossed EMA{span}"})
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"symbol": s, "error": str(exc)})
+
+    rows.sort(key=lambda r: (r["vol_vs_avg"] or 0), reverse=True)
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    last_ts = max((df.index[-1] for df in intraday.values()), default=None)
+    is_open = (now.weekday() < 5 and (9, 15) <= (now.hour, now.minute) <= (15, 30)
+               and last_ts is not None and last_ts.date() == now.date())
+    return {"universe": universe, "symbols_scanned": len(syms), "mode": mode,
+            "market_open": is_open, "now_ist": str(now),
+            "data_as_of": str(last_ts) if last_ts is not None else None,
+            "elapsed_sec": round(time.time() - t0, 2), "vix": vix,
+            "setups": rows[:limit], "total_setups": len(rows), "errors": errors}
 
 
 # ---------------------------------------------------------------- NSE
@@ -277,6 +382,10 @@ def main() -> int:
     p = sub.add_parser("deals"); p.add_argument("--kind", choices=["bulk", "block"], default="bulk")
     p = sub.add_parser("optionchain"); p.add_argument("index", nargs="?", default="NIFTY")
     p = sub.add_parser("universe"); p.add_argument("name", choices=["nifty50", "nifty500"])
+    p = sub.add_parser("scan")
+    p.add_argument("--universe", choices=["watchlist", "nifty50", "nifty500"], default="watchlist")
+    p.add_argument("--mode", choices=["orb", "ema200", "both"], default="both")
+    p.add_argument("--limit", type=int, default=10)
     sub.add_parser("selftest")
     a = ap.parse_args()
 
@@ -288,6 +397,7 @@ def main() -> int:
             "candles": lambda: get_candles(a.symbol, a.interval, a.period), "vix": get_vix,
             "filings": lambda: get_filings(a.symbol, a.limit), "deals": lambda: get_deals(a.kind),
             "optionchain": lambda: get_option_chain(a.index), "universe": lambda: get_universe(a.name),
+            "scan": lambda: scan(a.universe, a.mode, a.limit),
         }[a.cmd]()
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
