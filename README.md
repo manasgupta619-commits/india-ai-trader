@@ -7,7 +7,7 @@ Eight Claude Code slash commands for Indian stock market (NSE/BSE) traders, plus
 ## Install (one step)
 
 ```bash
-git clone https://github.com/<your-username>/india-ai-trader.git && cd india-ai-trader && pip install -r requirements.txt && claude
+git clone https://github.com/manasgupta619-commits/india-ai-trader.git && cd india-ai-trader && pip install -r requirements.txt && claude
 ```
 
 Open Claude Code in that folder and the commands are available. Check the data helper any time:
